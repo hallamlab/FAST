@@ -94,6 +94,12 @@ void SubsetSuffixArray::toFiles( const std::string& baseName,
 void SubsetSuffixArray::match( const indexT*& beg, const indexT*& end,
                                const uchar* queryPtr, const uchar* text,
                                indexT maxHits, indexT minDepth ) const{
+  // DARKLING-AUDIT: guard against empty indices to avoid UB in buckets/index access.
+  if( index.empty() || buckets.empty() ){
+    beg = index.begin();
+    end = index.begin();
+    return;
+  }
   indexT depth = 0;
   const uchar* subsetMap = seed.firstMap();
 
@@ -142,6 +148,8 @@ void SubsetSuffixArray::match( const indexT*& beg, const indexT*& end,
 void SubsetSuffixArray::countMatches( std::vector<unsigned long long>& counts,
 				      const uchar* queryPtr,
 				      const uchar* text ) const{
+  // DARKLING-AUDIT: guard against empty indices to avoid UB in buckets/index access.
+  if( index.empty() || buckets.empty() ) return;
   indexT depth = 0;
   const uchar* subsetMap = seed.firstMap();
 

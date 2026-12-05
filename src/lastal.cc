@@ -21,6 +21,8 @@ SEM_T roundCheckSema;
 SEM_T inputOutputQueueSema;
 
 bool roundDone = 0;
+// DARKLING-AUDIT: avoid writer/worker threads touching freed resources on shutdown.
+volatile bool shutdownRequested = false;
 
 unsigned volumes = 1;
 unsigned volume = 0;
@@ -868,6 +870,13 @@ void *writerFunction(void *arguments){
     SEM_WAIT(writerSema);
 
     SEM_WAIT(inputOutputQueueSema);
+    if (outputQueue.empty()) {
+      SEM_POST(inputOutputQueueSema);
+      if (shutdownRequested) {
+        break;
+      }
+      continue;
+    }
     current = outputQueue.front();
     outputQueue.pop();
     id = idOutputQueue.front();
@@ -905,6 +914,8 @@ void *writerFunction(void *arguments){
     }
     SEM_POST(roundCheckSema);
   }
+  // DARKLING-AUDIT: explicit return to avoid UB from falling off the end.
+  return (void *) 0;
 }
 
 void readerFunction( std::istream& in ) {
@@ -999,6 +1010,9 @@ void *threadFunction(void *__threadData){
   while (1) {
     SEM_WAIT(data->readSema);
     SEM_WAIT(data->writeSema);
+    if (shutdownRequested) {
+      break;
+    }
 
     data->outputVector = data->outputVectorQueue->front();
     data->outputVectorQueue->pop();
@@ -1024,6 +1038,7 @@ void *threadFunction(void *__threadData){
     SEM_POST(readerSema);
     SEM_POST(writerSema);
   }
+  // DARKLING-AUDIT: explicit return to keep UBsan happy and document exit path.
   return (void *) 0;
 }
 
@@ -1059,13 +1074,18 @@ void lastal(int argc, char **argv) {
 
   initializeEvalueCalulator(args->lastdbName + ".prj", scoreMatrix, *inputBegin);
 
+  bool threadsStarted = false;
   for (char **i = *inputBegin ? inputBegin : defaultInput; *i; ++i) {
     std::ifstream inFileStream;
     std::istream &in = openIn(*i, inFileStream);
 
-    pthread_create(&writerThread, 0, writerFunction, 0);
-    for (int j = 0; j < args->threadNum; j++) {
-      pthread_create(&(threads[j]), 0, threadFunction, (void *) threadDatas[j]);
+    if (!threadsStarted) {
+      // DARKLING-AUDIT: start worker threads once to avoid duplicate writers.
+      pthread_create(&writerThread, 0, writerFunction, 0);
+      for (int j = 0; j < args->threadNum; j++) {
+        pthread_create(&(threads[j]), 0, threadFunction, (void *) threadDatas[j]);
+      }
+      threadsStarted = true;
     }
 
     for (int j = 0; j < args->threadNum; j++) {
@@ -1074,6 +1094,18 @@ void lastal(int argc, char **argv) {
       }
     }
     readerFunction(in);
+  }
+
+  // DARKLING-AUDIT: request shutdown and join threads before closing mapped files.
+  shutdownRequested = true;
+  SEM_POST(writerSema);
+  for (int j = 0; j < args->threadNum; j++) {
+    SEM_POST(threadDatas[j]->readSema);
+    SEM_POST(threadDatas[j]->writeSema);
+  }
+  pthread_join(writerThread, 0);
+  for (int j = 0; j < args->threadNum; j++) {
+    pthread_join(threads[j], 0);
   }
 
   text->closeFiles();
